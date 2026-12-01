@@ -1729,9 +1729,12 @@ func (n *DropLibraryStmt) Accept(v Visitor) (Node, bool) {
  * JSON duality views
  */
 
-// CreateJSONDualityViewStmt is a CREATE JSON DUALITY VIEW statement:
+// CreateJSONDualityViewStmt is a CREATE JSON DUALITY VIEW statement
+// (MySQL 26.10 §15.1.17):
 //
-//	CREATE [OR REPLACE] JSON DUALITY VIEW [IF NOT EXISTS] view_name
+//	CREATE [OR REPLACE] [ALGORITHM = {UNDEFINED | MERGE}]
+//	    [DEFINER = user] [SQL SECURITY {DEFINER | INVOKER}]
+//	    JSON [RELATIONAL] DUALITY VIEW [IF NOT EXISTS] view_name
 //	    AS select_statement
 type CreateJSONDualityViewStmt struct {
 	ddlNode
@@ -1740,6 +1743,14 @@ type CreateJSONDualityViewStmt struct {
 	IfNotExists bool
 	ViewName    *TableName
 	Select      StmtNode
+
+	// Algorithm, Definer, and Security are nil when the clause is
+	// absent.
+	Algorithm *ViewAlgorithm
+	Definer   *auth.UserIdentity
+	Security  *ViewSecurity
+	// Relational records the optional RELATIONAL noise word.
+	Relational bool
 }
 
 // Restore implements Node interface.
@@ -1748,7 +1759,27 @@ func (n *CreateJSONDualityViewStmt) Restore(ctx *format.RestoreCtx) error {
 	if n.OrReplace {
 		ctx.WriteKeyWord("OR REPLACE ")
 	}
-	ctx.WriteKeyWord("JSON DUALITY VIEW ")
+	if n.Algorithm != nil {
+		ctx.WriteKeyWord("ALGORITHM ")
+		ctx.WritePlain("= ")
+		ctx.WriteKeyWord(n.Algorithm.String())
+		ctx.WritePlain(" ")
+	}
+	if n.Definer != nil {
+		if err := restoreDefiner(ctx, n.Definer, "CreateJSONDualityViewStmt"); err != nil {
+			return err
+		}
+	}
+	if n.Security != nil {
+		ctx.WriteKeyWord("SQL SECURITY ")
+		ctx.WriteKeyWord(n.Security.String())
+		ctx.WritePlain(" ")
+	}
+	if n.Relational {
+		ctx.WriteKeyWord("JSON RELATIONAL DUALITY VIEW ")
+	} else {
+		ctx.WriteKeyWord("JSON DUALITY VIEW ")
+	}
 	if n.IfNotExists {
 		ctx.WriteKeyWord("IF NOT EXISTS ")
 	}
@@ -1824,25 +1855,84 @@ func (n *AlterJSONDualityViewStmt) Accept(v Visitor) (Node, bool) {
 	return v.Leave(n)
 }
 
-// JSONDualityObjectItem is one 'key' : value pair of a
-// JSON_DUALITY_OBJECT expression.
-type JSONDualityObjectItem struct {
-	Key   string
-	Value ExprNode
+// JSONDualityAnnotationType is the operation a JSON duality view
+// annotation allows or forbids.
+type JSONDualityAnnotationType int
+
+// JSONDualityAnnotationType values.
+const (
+	JSONDualityInsert JSONDualityAnnotationType = iota + 1
+	JSONDualityUpdate
+	JSONDualityDelete
+	JSONDualityCheck
+)
+
+// String implements fmt.Stringer.
+func (t JSONDualityAnnotationType) String() string {
+	switch t {
+	case JSONDualityInsert:
+		return "INSERT"
+	case JSONDualityUpdate:
+		return "UPDATE"
+	case JSONDualityDelete:
+		return "DELETE"
+	case JSONDualityCheck:
+		return "CHECK"
+	}
+	return ""
 }
 
-// JSONDualityObjectExpr is a JSON_DUALITY_OBJECT('key' : value, ...)
-// expression, the select-list constructor of JSON duality views.
+// JSONDualityAnnotation is one table or column annotation of a JSON
+// duality view (MySQL 26.10 §15.1.17): INSERT, UPDATE, DELETE, or CHECK,
+// or its restrictive NO counterpart when No is set.
+type JSONDualityAnnotation struct {
+	Type JSONDualityAnnotationType
+	No   bool
+}
+
+// restoreJSONDualityAnnotations writes WITH (a, b, ...).
+func restoreJSONDualityAnnotations(ctx *format.RestoreCtx, anns []*JSONDualityAnnotation) {
+	ctx.WriteKeyWord("WITH ")
+	ctx.WritePlain("(")
+	for i, a := range anns {
+		if i != 0 {
+			ctx.WritePlain(", ")
+		}
+		if a.No {
+			ctx.WriteKeyWord("NO ")
+		}
+		ctx.WriteKeyWord(a.Type.String())
+	}
+	ctx.WritePlain(")")
+}
+
+// JSONDualityObjectItem is one 'key' : value pair of a
+// JSON_DUALITY_OBJECT expression. Annotations holds the column
+// annotations of a `key : column WITH (...)` pair.
+type JSONDualityObjectItem struct {
+	Key         string
+	Value       ExprNode
+	Annotations []*JSONDualityAnnotation
+}
+
+// JSONDualityObjectExpr is a JSON_DUALITY_OBJECT([WITH (...)] 'key' :
+// value, ...) expression, the select-list constructor of JSON duality
+// views. Annotations holds the table annotations.
 type JSONDualityObjectExpr struct {
 	exprNode
 
-	Items []*JSONDualityObjectItem
+	Annotations []*JSONDualityAnnotation
+	Items       []*JSONDualityObjectItem
 }
 
 // Restore implements Node interface.
 func (n *JSONDualityObjectExpr) Restore(ctx *format.RestoreCtx) error {
 	ctx.WriteKeyWord("JSON_DUALITY_OBJECT")
 	ctx.WritePlain("(")
+	if len(n.Annotations) > 0 {
+		restoreJSONDualityAnnotations(ctx, n.Annotations)
+		ctx.WritePlain(" ")
+	}
 	for i, item := range n.Items {
 		if i != 0 {
 			ctx.WritePlain(", ")
@@ -1851,6 +1941,10 @@ func (n *JSONDualityObjectExpr) Restore(ctx *format.RestoreCtx) error {
 		ctx.WritePlain(" : ")
 		if err := item.Value.Restore(ctx); err != nil {
 			return annotatef(err, "An error occurred while restore JSONDualityObjectExpr.Items[%d]", i)
+		}
+		if len(item.Annotations) > 0 {
+			ctx.WritePlain(" ")
+			restoreJSONDualityAnnotations(ctx, item.Annotations)
 		}
 	}
 	ctx.WritePlain(")")

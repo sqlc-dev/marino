@@ -111,17 +111,31 @@ func (r *rdParser) parseSimpleExprAtom() ast.ExprNode {
 		}
 		return r.setOrigin(r.parseSubSelect(), start)
 	case jsonDualityObject:
-		// SimpleExpr: "JSON_DUALITY_OBJECT" '(' [stringLit ':' Expression
-		// (',' stringLit ':' Expression)*] ')' — the select-list
-		// constructor of JSON duality views (MySQL 26.7 §15.1.14).
+		// json_duality_object_expression (MySQL 26.10 §15.1.17), the
+		// select-list constructor of JSON duality views:
+		//
+		//	"JSON_DUALITY_OBJECT" '(' ["WITH" table_annotations_expression]
+		//	    [json_duality_key_value_pair (',' json_duality_key_value_pair)*] ')'
+		//	json_duality_key_value_pair:
+		//	    stringLit ':' Expression ["WITH" column_annotations_expression]
+		//
+		// The value is any expression (a column, or a parenthesized
+		// descendant subquery); the server, not the grammar, restricts it.
 		r.advance()
 		r.expect(int('('))
 		x := &ast.JSONDualityObjectExpr{}
+		if r.tok() == with {
+			x.Annotations = r.parseJSONDualityAnnotations()
+		}
 		if r.tok() != int(')') {
 			for {
 				key := r.expect(stringLit).lit
 				r.expect(int(':'))
-				x.Items = append(x.Items, &ast.JSONDualityObjectItem{Key: key, Value: r.parseExpression()})
+				item := &ast.JSONDualityObjectItem{Key: key, Value: r.parseExpression()}
+				if r.tok() == with {
+					item.Annotations = r.parseJSONDualityAnnotations()
+				}
+				x.Items = append(x.Items, item)
 				if !r.accept(int(',')) {
 					break
 				}
@@ -954,6 +968,7 @@ func (r *rdParser) parseSumExprBuiltin(start int) ast.ExprNode {
 	distinct := false
 	var args []ast.ExprNode
 	var orderBy *ast.OrderByClause
+	nullClause := ast.JSONNullClauseNone
 
 	// BuggyDefaultFalseDistinctOpt / DistinctKwd / "ALL" prefixes.
 	parseBuggyDistinct := func() bool {
@@ -1016,6 +1031,21 @@ func (r *rdParser) parseSumExprBuiltin(start int) ast.ExprNode {
 	case jsonArrayagg:
 		r.accept(all)
 		args = []ast.ExprNode{r.parseExpression()}
+		// json_constructor_null_clause: "NULL" "ON" "NULL" |
+		// "ABSENT" "ON" "NULL" — the nested-descendant form of JSON
+		// duality views (MySQL 26.10 §15.1.17).
+		switch {
+		case r.tok() == null:
+			r.advance()
+			r.expect(on)
+			r.expect(null)
+			nullClause = ast.JSONNullOnNull
+		case isIdentifierTok(r.tok()) && strings.EqualFold(r.cur().lit, "ABSENT"):
+			r.advance()
+			r.expect(on)
+			r.expect(null)
+			nullClause = ast.JSONAbsentOnNull
+		}
 	case jsonObjectAgg:
 		r.accept(all)
 		a1 := r.parseExpression()
@@ -1034,11 +1064,13 @@ func (r *rdParser) parseSumExprBuiltin(start int) ast.ExprNode {
 		name = ast.AggFuncVarPop
 	}
 
-	if spec := r.parseOptWindowingClause(); spec != nil {
-		w := &ast.WindowFuncExpr{Name: name, Args: args, Distinct: distinct, Spec: *spec}
-		return r.setOrigin(w, start)
+	if nullClause == ast.JSONNullClauseNone {
+		if spec := r.parseOptWindowingClause(); spec != nil {
+			w := &ast.WindowFuncExpr{Name: name, Args: args, Distinct: distinct, Spec: *spec}
+			return r.setOrigin(w, start)
+		}
 	}
-	agg := &ast.AggregateFuncExpr{F: name, Args: args, Distinct: distinct}
+	agg := &ast.AggregateFuncExpr{F: name, Args: args, Distinct: distinct, NullClause: nullClause}
 	if orderBy != nil {
 		agg.Order = orderBy
 	}
@@ -1699,4 +1731,43 @@ func (r *rdParser) parseJSONTableColumn() *ast.JSONTableColumn {
 	col.Path = r.parseExpression()
 	r.parseJSONOnResponses(&col.OnEmpty, &col.OnError)
 	return col
+}
+
+// parseJSONDualityAnnotations parses the WITH clause of a JSON duality
+// object or column (MySQL 26.10 §15.1.17):
+//
+//	"WITH" (annotation | '(' annotation (',' annotation)* ')')
+//	annotation: ["NO"] ("INSERT" | "UPDATE" | "DELETE" | "CHECK")
+//
+// A single annotation may be written without parentheses. Which
+// annotations a column admits (UPDATE and CHECK), and duplicates or
+// contradictions, are checked by the server rather than the grammar.
+func (r *rdParser) parseJSONDualityAnnotations() []*ast.JSONDualityAnnotation {
+	r.expect(with)
+	one := func() *ast.JSONDualityAnnotation {
+		a := &ast.JSONDualityAnnotation{No: r.accept(no)}
+		switch r.tok() {
+		case insert:
+			a.Type = ast.JSONDualityInsert
+		case update:
+			a.Type = ast.JSONDualityUpdate
+		case deleteKwd:
+			a.Type = ast.JSONDualityDelete
+		case check:
+			a.Type = ast.JSONDualityCheck
+		default:
+			r.syntaxError()
+		}
+		r.advance()
+		return a
+	}
+	if !r.accept(int('(')) {
+		return []*ast.JSONDualityAnnotation{one()}
+	}
+	anns := []*ast.JSONDualityAnnotation{one()}
+	for r.accept(int(',')) {
+		anns = append(anns, one())
+	}
+	r.expect(int(')'))
+	return anns
 }

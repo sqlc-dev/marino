@@ -46,7 +46,9 @@ func (r *rdParser) parseCreateViewStmt() ast.StmtNode {
 	}
 	// ViewAlgorithm
 	algorithmV := ast.AlgorithmUndefined
+	hasAlgorithm, hasDefiner, hasSecurity := false, false, false
 	if r.tok() == algorithm {
+		hasAlgorithm = true
 		r.advance()
 		r.expect(eq)
 		switch r.tok() {
@@ -64,6 +66,7 @@ func (r *rdParser) parseCreateViewStmt() ast.StmtNode {
 	// ViewDefiner
 	definerV := &auth.UserIdentity{CurrentUser: true}
 	if r.tok() == definer {
+		hasDefiner = true
 		r.advance()
 		r.expect(eq)
 		definerV = r.parseUsername()
@@ -71,6 +74,7 @@ func (r *rdParser) parseCreateViewStmt() ast.StmtNode {
 	// ViewSQLSecurity
 	securityV := ast.SecurityDefiner
 	if r.tok() == sql {
+		hasSecurity = true
 		r.advance()
 		r.expect(security)
 		switch r.tok() {
@@ -82,6 +86,22 @@ func (r *rdParser) parseCreateViewStmt() ast.StmtNode {
 			r.syntaxError()
 		}
 		r.advance()
+	}
+	if r.tok() == jsonType {
+		// CreateJSONDualityViewStmt shares the view options (MySQL 26.10
+		// §15.1.17). The server, not the grammar, limits its ALGORITHM
+		// to UNDEFINED and MERGE.
+		stmt := &ast.CreateJSONDualityViewStmt{OrReplace: orReplace}
+		if hasAlgorithm {
+			stmt.Algorithm = &algorithmV
+		}
+		if hasDefiner {
+			stmt.Definer = definerV
+		}
+		if hasSecurity {
+			stmt.Security = &securityV
+		}
+		return r.finishCreateJSONDualityViewStmt(stmt)
 	}
 	r.expect(view)
 	// ViewName: TableName
