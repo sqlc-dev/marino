@@ -872,7 +872,22 @@ type AggregateFuncExpr struct {
 	Distinct bool
 	// Order is only used in GROUP_CONCAT
 	Order *OrderByClause
+	// NullClause is the json_constructor_null_clause of a
+	// JSON_ARRAYAGG inside a JSON duality view (MySQL 26.10 §15.1.17);
+	// JSONNullClauseNone when absent.
+	NullClause JSONNullClause
 }
+
+// JSONNullClause is the NULL ON NULL / ABSENT ON NULL clause of a JSON
+// constructor.
+type JSONNullClause int
+
+// JSONNullClause values.
+const (
+	JSONNullClauseNone JSONNullClause = iota
+	JSONNullOnNull
+	JSONAbsentOnNull
+)
 
 // Restore implements Node interface.
 func (n *AggregateFuncExpr) Restore(ctx *format.RestoreCtx) error {
@@ -910,6 +925,12 @@ func (n *AggregateFuncExpr) Restore(ctx *format.RestoreCtx) error {
 				return annotatef(err, "An error occurred while restore AggregateFuncExpr.Args[%d]", i)
 			}
 		}
+	}
+	switch n.NullClause {
+	case JSONNullOnNull:
+		ctx.WriteKeyWord(" NULL ON NULL")
+	case JSONAbsentOnNull:
+		ctx.WriteKeyWord(" ABSENT ON NULL")
 	}
 	ctx.WritePlain(")")
 	return nil

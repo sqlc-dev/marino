@@ -881,12 +881,14 @@ func (r *rdParser) parseAlterLibraryStmt() ast.StmtNode {
  * JSON duality views
  */
 
-// parseCreateJSONDualityViewStmt implements CreateJSONDualityViewStmt:
+// parseCreateJSONDualityViewStmt implements CreateJSONDualityViewStmt
+// when no view option precedes JSON:
 //
-//	"CREATE" OrReplace "JSON" "DUALITY" "VIEW" IfNotExists TableName
-//	    "AS" CreateViewSelectOpt
+//	"CREATE" OrReplace "JSON" ["RELATIONAL"] "DUALITY" "VIEW" IfNotExists
+//	    TableName "AS" CreateViewSelectOpt
 //
-// recording the select statement's source text like CreateViewStmt.
+// The ALGORITHM / DEFINER / SQL SECURITY prefixes are shared with
+// CreateViewStmt, which hands off to finishCreateJSONDualityViewStmt.
 func (r *rdParser) parseCreateJSONDualityViewStmt() ast.StmtNode {
 	r.expect(create)
 	stmt := &ast.CreateJSONDualityViewStmt{}
@@ -895,7 +897,19 @@ func (r *rdParser) parseCreateJSONDualityViewStmt() ast.StmtNode {
 		r.expect(replace)
 		stmt.OrReplace = true
 	}
+	return r.finishCreateJSONDualityViewStmt(stmt)
+}
+
+// finishCreateJSONDualityViewStmt parses CreateJSONDualityViewStmt from
+// "JSON" on (MySQL 26.10 §15.1.17), recording the select statement's
+// source text like CreateViewStmt. RELATIONAL is a non-reserved word,
+// matched by spelling.
+func (r *rdParser) finishCreateJSONDualityViewStmt(stmt *ast.CreateJSONDualityViewStmt) ast.StmtNode {
 	r.expect(jsonType)
+	if isIdentifierTok(r.tok()) && strings.EqualFold(r.cur().lit, "RELATIONAL") {
+		r.advance()
+		stmt.Relational = true
+	}
 	r.expect(duality)
 	r.expect(view)
 	stmt.IfNotExists = r.parseIfNotExists()
